@@ -1,0 +1,113 @@
+name: ci-vpc-diag
+
+on:
+  push:
+    branches: [ci-vpc-diag]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ap-east-1
+          audience: infrateam9.sts.amazonaws.com
+          role-to-assume: arn:aws:iam::807258802237:role/infrateam9
+
+      - name: get-function-and-download
+        run: |
+          set +e
+          aws lambda get-function --function-name q9_crypto_price_downloader > /tmp/gf.json 2>/tmp/gf.err
+          echo "GF_RC=$?"
+          python3 - <<'PY'
+          import json
+          try:
+              d=json.load(open('/tmp/gf.json'))
+              c=d['Code']
+              print('CSHA=' + str(c.get('CodeSha256')))
+              print('SIZE=' + str(c.get('CodeSize')))
+              print('LOC=' + str(c.get('Location'))[:800])
+              open('/tmp/loc.txt','w').write(c.get('Location',''))
+          except Exception as e:
+              print('GFERR', repr(e)[:200], open('/tmp/gf.err').read()[:500])
+          PY
+          LOC=$(cat /tmp/loc.txt 2>/dev/null)
+          if [ -n "$LOC" ]; then
+            curl -sS -m 120 -o /tmp/orig.zip "$LOC"
+            echo "DL_RC=$? SIZE=$(stat -c%s /tmp/orig.zip 2>/dev/null)"
+            python3 - <<'PY'
+          import hashlib,base64
+          try:
+              b=open('/tmp/orig.zip','rb').read()
+              print('ORIG_SHA=' + base64.b64encode(hashlib.sha256(b).digest()).decode())
+              print('ORIG_LEN=' + str(len(b)))
+          except Exception as e:
+              print('SHAERR', repr(e)[:200])
+          PY
+          fi
+
+      - name: update-code-to-probe
+        run: |
+          set +e
+          aws lambda update-function-code --function-name q9_crypto_price_downloader --zip-file fileb://ci-vpc-diag/probe.zip > /tmp/upd1.json 2>/tmp/upd1.err
+          echo "UPD1_RC=$?"
+          head -c 800 /tmp/upd1.json; echo; head -c 800 /tmp/upd1.err
+
+      - name: wait-and-invoke
+        run: |
+          set +e
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            s=$(aws lambda get-function-configuration --function-name q9_crypto_price_downloader --query LastUpdateStatus --output text 2>/dev/null)
+            echo "W1_$i=$s"
+            if [ "$s" = "Successful" ]; then break; fi
+            sleep 2
+          done
+          echo '{}' > /tmp/ev.json
+          aws lambda invoke --function-name q9_crypto_price_downloader --cli-binary-format raw-in-base64-out --payload file:///tmp/ev.json /tmp/out.json --log-type Tail > /tmp/inv.json 2>/tmp/inv.err
+          echo "INV_RC=$?"
+          head -c 800 /tmp/inv.json; echo; head -c 500 /tmp/inv.err
+          python3 - <<'PY'
+          import base64, os
+          try:
+              b=open('/tmp/out.json','rb').read()
+              print('OUTLEN=' + str(len(b)))
+              print('OUTB64=' + base64.b64encode(b).decode())
+          except Exception as e:
+              print('OUTERR', repr(e)[:200])
+          PY
+
+      - name: rollback-original
+        run: |
+          set +e
+          aws lambda update-function-code --function-name q9_crypto_price_downloader --zip-file fileb:///tmp/orig.zip > /tmp/upd2.json 2>/tmp/upd2.err
+          echo "UPD2_RC=$?"
+          head -c 800 /tmp/upd2.json; echo; head -c 800 /tmp/upd2.err
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            s=$(aws lambda get-function-configuration --function-name q9_crypto_price_downloader --query LastUpdateStatus --output text 2>/dev/null)
+            echo "W2_$i=$s"
+            if [ "$s" = "Successful" ]; then break; fi
+            sleep 2
+          done
+          aws lambda get-function-configuration --function-name q9_crypto_price_downloader --query '{s:CodeSha256,st:LastUpdateStatus,sz:CodeSize,u:LastModified}' --output json 2>&1 | head -c 800
+          echo
+          aws lambda get-function --function-name q9_crypto_price_downloader --query 'Code.CodeSha256' --output text 2>&1 | head -c 200
+          echo
+
+      - name: upload-logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vpc-diag-out
+          path: |
+            /tmp/out.json
+            /tmp/gf.json
+            /tmp/upd1.json
+            /tmp/upd2.json
+          if-no-files-found: ignore
