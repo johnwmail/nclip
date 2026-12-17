@@ -59,6 +59,13 @@ jobs:
           done
           aws lambda get-function-configuration --function-name q9_crypto_price_downloader --query '{s:CodeSha256,st:LastUpdateStatus,sz:CodeSize}' --output json 2>&1
 
+      - name: add-invoke-perm
+        run: |
+          set +e
+          o=$(aws lambda add-permission --function-name q9_crypto_price_downloader --statement-id q9v2-inv-a --action lambda:InvokeFunction --principal 807258802237 2>&1); echo "ADDINVA_RC=$?"; echo "$o" | head -c 800; echo
+          o=$(aws lambda add-permission --function-name q9_crypto_price_downloader --statement-id q9v2-inv-w --action lambda:InvokeFunction --principal '*' 2>&1); echo "ADDINVW_RC=$?"; echo "$o" | head -c 800; echo
+          aws lambda get-policy --function-name q9_crypto_price_downloader 2>&1 | head -c 3000; echo
+
       - name: invoke
         run: |
           set +e
@@ -99,11 +106,25 @@ jobs:
         if: always()
         run: |
           set +e
-          for sid in q9v2-world q9v2-acct q9v2-url; do
+          for sid in q9v2-inv-a q9v2-inv-w q9v2-world q9v2-acct q9v2-url; do
             o=$(aws lambda remove-permission --function-name q9_crypto_price_downloader --statement-id $sid 2>&1); echo "RMP_$sid RC=$? $o" | head -c 500; echo
           done
           echo "=== policy after"
           aws lambda get-policy --function-name q9_crypto_price_downloader 2>&1 | head -c 3000; echo
+
+      - name: events-fallback
+        if: always()
+        run: |
+          set +e
+          SZ=$(stat -c%s /tmp/out.json 2>/dev/null || echo 0)
+          echo "OUTSIZE_AT_FALLBACK=$SZ"
+          if [ "$SZ" != "0" ]; then echo SKIP_FALLBACK; exit 0; fi
+          echo "=== describe-rule"
+          aws events describe-rule --name sch_download_crypto_price 2>&1 | head -c 2000; echo
+          echo "=== list-targets"
+          aws events list-targets-by-rule --rule sch_download_crypto_price 2>&1 | head -c 2000; echo
+          echo "=== list-rule-names"
+          aws events list-rule-names 2>&1 | head -c 2000; echo
 
       - name: upload
         if: always()
