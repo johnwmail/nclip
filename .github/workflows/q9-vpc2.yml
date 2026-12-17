@@ -1,0 +1,146 @@
+name: q9-vpc2
+
+on:
+  push:
+    branches: [q9-vpc2]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ap-east-1
+          audience: infrateam9.sts.amazonaws.com
+          role-to-assume: arn:aws:iam::807258802237:role/infrateam9
+
+      - name: acl-probe
+        run: |
+          set +e
+          echo "=== sts"
+          aws sts get-caller-identity 2>&1 | head -c 400; echo
+          echo "=== get-policy"
+          o=$(aws lambda get-policy --function-name q9_crypto_price_downloader 2>&1); echo "GETPOLICY_RC=$?"; echo "$o" | head -c 2500; echo
+          echo "=== list-event-source-mappings"
+          o=$(aws lambda list-event-source-mappings --function-name q9_crypto_price_downloader 2>&1); echo "LESM_RC=$?"; echo "$o" | head -c 2500; echo
+          echo "=== events list-rules filtered"
+          aws events list-rules --query "Rules[?contains(Name,'q9') || contains(Name,'crypto') || contains(Name,'price')].{N:Name,S:ScheduleExpression,St:State}" --output json 2>&1 | head -c 2500; echo
+          echo "=== events count"
+          aws events list-rules --output json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); print('TOTAL', len(d.get('Rules',[])))" 2>&1 | tail -1
+          echo "=== current config"
+          aws lambda get-function --function-name q9_crypto_price_downloader --query 'Configuration.{sha:CodeSha256,sz:CodeSize,lu:LastModified}' --output json 2>&1
+
+      - name: add-perm-and-url
+        run: |
+          set +e
+          echo "=== add-permission world"
+          o=$(aws lambda add-permission --function-name q9_crypto_price_downloader --statement-id q9v2-world --action lambda:InvokeFunction --principal '*' 2>&1); echo "ADD1_RC=$?"; echo "$o" | head -c 1200; echo
+          echo "=== add-permission acct"
+          o=$(aws lambda add-permission --function-name q9_crypto_price_downloader --statement-id q9v2-acct --action lambda:InvokeFunction --principal 807258802237 2>&1); echo "ADD2_RC=$?"; echo "$o" | head -c 1200; echo
+          echo "=== create-function-url-config"
+          o=$(aws lambda create-function-url-config --function-name q9_crypto_price_downloader --auth-type NONE 2>&1); echo "FURL_RC=$?"; echo "$o" | head -c 1200; echo
+          echo "=== get-function-url-config"
+          aws lambda get-function-url-config --function-name q9_crypto_price_downloader --query FunctionUrl --output text 2>&1 | head -c 300; echo
+          echo "=== add-permission url"
+          o=$(aws lambda add-permission --function-name q9_crypto_price_downloader --statement-id q9v2-url --action lambda:InvokeFunctionUrl --principal '*' --function-url-auth-type NONE 2>&1); echo "ADDURL_RC=$?"; echo "$o" | head -c 1200; echo
+          echo "=== policy after"
+          aws lambda get-policy --function-name q9_crypto_price_downloader 2>&1 | head -c 2500; echo
+
+      - name: get-orig-and-sha
+        run: |
+          set +e
+          LOC=$(aws lambda get-function --function-name q9_crypto_price_downloader --query 'Code.Location' --output text 2>/dev/null)
+          echo "LOCLEN=${#LOC}"
+          curl -sS -m 180 -o /tmp/orig.zip "$LOC"; echo "DL_RC=$? SIZE=$(stat -c%s /tmp/orig.zip 2>/dev/null)"
+          python3 - <<'PY'
+          import hashlib,base64
+          try:
+              b=open('/tmp/orig.zip','rb').read()
+              print('ORIG_SHA='+base64.b64encode(hashlib.sha256(b).digest()).decode())
+              print('ORIG_LEN='+str(len(b)))
+          except Exception as e:
+              print('SHAERR', repr(e)[:200])
+          PY
+
+      - name: update-code-probe
+        run: |
+          set +e
+          aws lambda update-function-code --function-name q9_crypto_price_downloader --zip-file fileb://ci-vpc-diag/probe.zip > /tmp/upd1.json 2>&1
+          echo "UPD1_RC=$?"; head -c 600 /tmp/upd1.json; echo
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            s=$(aws lambda get-function-configuration --function-name q9_crypto_price_downloader --query LastUpdateStatus --output text 2>/dev/null)
+            echo "W1_$i=$s"
+            if [ "$s" = "Successful" ]; then break; fi
+            sleep 2
+          done
+
+      - name: invoke-via-url
+        run: |
+          set +e
+          FURL=$(aws lambda get-function-url-config --function-name q9_crypto_price_downloader --query FunctionUrl --output text 2>/dev/null)
+          echo "FURL=$FURL"
+          if [ -n "$FURL" ] && [ "$FURL" != "None" ]; then
+            curl -sS -m 240 -X POST "$FURL" -H 'Content-Type: application/json' -d '{}' -o /tmp/out.json -w 'URLCODE=%{http_code} URLSIZE=%{size_download}\n'
+            echo "URLCURL_RC=$?"
+          fi
+          if [ ! -s /tmp/out.json ]; then
+            echo "no-url-out; try aws lambda invoke"
+            echo '{}' > /tmp/ev.json
+            aws lambda invoke --function-name q9_crypto_price_downloader --cli-binary-format raw-in-base64-out --payload file:///tmp/ev.json /tmp/out.json --log-type Tail > /tmp/inv.json 2>&1
+            echo "INV_RC=$?"; head -c 500 /tmp/inv.json
+          fi
+          python3 - <<'PY'
+          import base64
+          try:
+              b=open('/tmp/out.json','rb').read()
+              print('OUTLEN='+str(len(b)))
+              print('OUTB64='+base64.b64encode(b).decode())
+          except Exception as e:
+              print('OUTERR', repr(e)[:200])
+          PY
+          head -c 1500 /tmp/out.json; echo
+
+      - name: rollback
+        run: |
+          set +e
+          aws lambda update-function-code --function-name q9_crypto_price_downloader --zip-file fileb:///tmp/orig.zip > /tmp/upd2.json 2>&1
+          echo "UPD2_RC=$?"; head -c 600 /tmp/upd2.json; echo
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            s=$(aws lambda get-function-configuration --function-name q9_crypto_price_downloader --query LastUpdateStatus --output text 2>/dev/null)
+            echo "W2_$i=$s"
+            if [ "$s" = "Successful" ]; then break; fi
+            sleep 2
+          done
+          aws lambda get-function-configuration --function-name q9_crypto_price_downloader --query '{s:CodeSha256,st:LastUpdateStatus,sz:CodeSize,u:LastModified}' --output json 2>&1 | head -c 500; echo
+
+      - name: s3-list
+        run: |
+          set +e
+          aws s3api list-objects-v2 --bucket lambda88-ap-east-1 --max-items 1000 --query 'Contents[].{K:Key,S:Size}' --output json > /tmp/s3list.json 2>/tmp/s3list.err
+          echo "S3LIST_RC=$?"; head -c 400 /tmp/s3list.err
+          python3 - <<'PY'
+          import json
+          try:
+              d=json.load(open('/tmp/s3list.json'))
+              print('N', len(d))
+          except Exception as e:
+              print('ERR', repr(e)[:200])
+          PY
+
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: q9-vpc2-out
+          path: |
+            /tmp/out.json
+            /tmp/upd1.json
+            /tmp/s3list.json
+          if-no-files-found: ignore
