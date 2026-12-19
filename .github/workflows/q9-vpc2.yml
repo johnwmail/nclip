@@ -69,13 +69,22 @@ jobs:
       - name: invoke
         run: |
           set +e
-          echo '{}' > /tmp/ev.json
-          aws lambda invoke --function-name q9_crypto_price_downloader --cli-binary-format raw-in-base64-out --cli-read-timeout 260 --payload file:///tmp/ev.json /tmp/out.json --log-type Tail > /tmp/inv.json 2>&1
-          echo "INV_RC=$?"; head -c 300 /tmp/inv.json; echo
+          for p in 0 1 2; do
+            echo "{\"part\": $p}" > /tmp/ev_$p.json
+            aws lambda invoke --function-name q9_crypto_price_downloader --cli-binary-format raw-in-base64-out --cli-read-timeout 260 --payload file:///tmp/ev_$p.json /tmp/out_$p.json --log-type Tail > /tmp/inv_$p.json 2>&1
+            echo "INV_${p}_RC=$?"; head -c 200 /tmp/inv_$p.json; echo
+          done
           python3 - <<'PY'
-          import base64
+          import base64, json
+          parts = []
+          for p in (0, 1, 2):
+              try:
+                  parts.append(json.loads(open('/tmp/out_%d.json' % p).read()))
+              except Exception as e:
+                  parts.append({'part': p, 'read_err': repr(e)[:200]})
           try:
-              b=open('/tmp/out.json','rb').read()
+              b = json.dumps(parts, ensure_ascii=False).encode()
+              open('/tmp/out.json','wb').write(b)
               print('OUTLEN='+str(len(b)))
               s=base64.b64encode(b).decode()
               for i in range(0, len(s), 18000):
